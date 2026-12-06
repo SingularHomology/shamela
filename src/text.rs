@@ -55,11 +55,15 @@ pub fn strip_markup(line: &str) -> (String, Option<u32>) {
     let mut rest = line;
     while let Some(open) = rest.find('<') {
         let after = &rest[open + 1..];
-        let is_tag = after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!');
-        let Some(close) = after.find('>').filter(|_| is_tag) else {
+        if !after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!') {
             out.push_str(&rest[..=open]);
             rest = after;
             continue;
+        }
+        // With no `>` left in the line, nothing after this is a tag either;
+        // searching again from every later `<` would take quadratic time.
+        let Some(close) = after.find('>') else {
+            break;
         };
         out.push_str(&rest[..open]);
         let tag = &after[..close];
@@ -152,6 +156,11 @@ mod tests {
         );
         assert_eq!(strip_markup("<b>نص</b><!-- x -->").0, "نص");
         assert_eq!(
+            strip_markup("a <b c <d").0,
+            "a <b c <d",
+            "unclosed tags are text"
+        );
+        assert_eq!(
             split_footnotes("نص\r_________\rحاشية"),
             ("نص\r", Some("حاشية"))
         );
@@ -167,5 +176,13 @@ mod tests {
     #[test]
     fn digits() {
         assert_eq!(arabic_digits("ج 12"), "ج ١٢");
+    }
+
+    #[test]
+    fn unclosed_tags_take_linear_time() {
+        let line = "<a".repeat(300_000);
+        let start = std::time::Instant::now();
+        assert_eq!(strip_markup(&line).0, line);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

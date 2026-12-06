@@ -2,7 +2,7 @@
 [![docs.rs](https://img.shields.io/docsrs/shamela)](https://docs.rs/shamela)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-A Rust library for reading [al-Maktaba al-Shamela (المكتبة الشاملة)](https://shamela.ws) books into a single model of pages, paragraphs, footnotes, and a table of contents. Everything is handled in-process with no external dependencies (no Microsoft Access drivers, Java, or Lucene needed, and SQLite is bundled).
+A Rust library for reading [al-Maktaba al-Shamela (المكتبة الشاملة)](https://shamela.ws) books into a single model of pages, paragraphs, footnotes, and a table of contents. Everything is handled in-process and in pure Rust, with no external dependencies (no Microsoft Access drivers, SQLite, Java, or Lucene needed).
 
 Supported formats:
 

@@ -282,3 +282,140 @@ fn a_missing_catalog_is_a_file_error() {
     let missing = Catalog::open("/nonexistent/master.db").unwrap_err();
     assert!(matches!(missing, shamela::Error::Io(_)), "{missing}");
 }
+
+/// A `master.db` with the given authors and books.
+fn master_db(authors: &str, books: &str) -> Vec<u8> {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(&format!(
+        "CREATE TABLE category (category_id INTEGER, category_name TEXT, category_order INTEGER);
+         CREATE TABLE author (author_id INTEGER, author_name TEXT, death_number INTEGER);
+         CREATE TABLE book (book_id INTEGER, book_name TEXT, book_category INTEGER,
+                            authors TEXT, main_author INTEGER, printed INTEGER,
+                            major_online INTEGER, minor_online INTEGER, hidden INTEGER);
+         CREATE TABLE version (key TEXT, value INTEGER);
+         INSERT INTO category VALUES (1, 'الفقه', 1);
+         {authors}
+         {books}"
+    ))
+    .unwrap();
+    db.serialize(rusqlite::MAIN_DB).unwrap().to_vec()
+}
+
+#[test]
+fn books_list_each_author_once() {
+    let db = master_db(
+        "INSERT INTO author VALUES (1, 'الأول', 0), (2, 'الثاني', 0), (3, 'الثالث', 0);",
+        "INSERT INTO book VALUES (1, 'كتاب', 1, '3,2,3,2,1,3', 1, 0, 1, 0, 0);",
+    );
+    let catalog = Catalog::from_bytes(&db).unwrap();
+    let ids: Vec<u32> = catalog
+        .book(1)
+        .unwrap()
+        .authors
+        .iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(ids, [1, 3, 2], "the main author, then the others in order");
+}
+
+#[test]
+fn a_catalog_cannot_repeat_more_text_than_it_holds() {
+    // One author with a 100 KB name, credited a thousand times over on each
+    // of a thousand books, would be 100 GB of names. Crediting each author
+    // once makes it 100 MB, still far more than the file, which is refused.
+    let credits = vec!["1"; 1000].join(",");
+    let db = master_db(
+        &format!(
+            "INSERT INTO author VALUES (1, '{}', 0);",
+            "ا".repeat(50_000)
+        ),
+        &format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+             INSERT INTO book SELECT i, 'كتاب', 1, '{credits}', NULL, 0, 1, 0, 0 FROM n;"
+        ),
+    );
+    let error = Catalog::from_bytes(&db).unwrap_err().to_string();
+    assert!(error.contains("repeat more text"), "{error}");
+}
+
+#[test]
+fn compact_catalogs_cannot_repeat_more_text_than_they_hold() {
+    let books: Vec<String> = (1..=1000)
+        .map(|i| format!(r#"{{"id":{i},"name":"x","authors":[1,1,1],"major":1,"minor":0}}"#))
+        .collect();
+    let json = format!(
+        r#"{{"version":null,"categories":[],"authors":[{{"id":1,"name":"{}","death":null}}],"books":[{}]}}"#,
+        "a".repeat(100_000),
+        books.join(",")
+    );
+    let compact = miniz_oxide::deflate::compress_to_vec(json.as_bytes(), 6);
+    let error = Catalog::from_compact(&compact).unwrap_err().to_string();
+    assert!(error.contains("repeat more text"), "{error}");
+}
+
+#[test]
+fn entries_whose_contents_outgrow_their_declared_size_are_refused() {
+    // The 2 GiB limit on a package adds up declared sizes, so the zip reader
+    // must not read past them.
+    let mut bytes = package_bytes();
+    let name = format!("{BOOK}-1-0.sqlite");
+    let mut patched = 0;
+    for at in 0..bytes.len().saturating_sub(46) {
+        let signature = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let (size_at, name_length_at, name_at) = match signature {
+            0x0403_4b50 => (at + 22, at + 26, at + 30),
+            0x0201_4b50 => (at + 24, at + 28, at + 46),
+            _ => continue,
+        };
+        let length = u16::from_le_bytes([bytes[name_length_at], bytes[name_length_at + 1]]);
+        if bytes.get(name_at..name_at + usize::from(length)) == Some(name.as_bytes()) {
+            bytes[size_at..size_at + 4].copy_from_slice(&100u32.to_le_bytes());
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 2, "the local and central headers");
+    assert!(package::read_bytes(&bytes, None).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn adding_an_entry_does_not_follow_a_planted_link() {
+    let dir = std::env::temp_dir().join(format!("shamela-link-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{BOOK}-1-0.zip"));
+    std::fs::write(&path, package_bytes()).unwrap();
+    let victim = dir.join("victim");
+    std::fs::write(&victim, "untouched").unwrap();
+    // Links where the first temporary names of this process would go.
+    for call in 0..16 {
+        let partial = dir.join(format!(
+            "{BOOK}-1-0.zip.{}-{call}.partial",
+            std::process::id()
+        ));
+        std::os::unix::fs::symlink(&victim, &partial).unwrap();
+    }
+
+    package::add_entry(&path, &CatalogBook::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert!(package::read_entry(&path).unwrap().is_some());
+    // Only the planted links, the package and the victim are left.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 18);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_title_listed_many_times_is_one_heading() {
+    // Every row of `title` names heading 10, whose text would otherwise be
+    // copied once a row.
+    let rows: Vec<String> = (0..2000).map(|_| "(10, 1, 0)".to_string()).collect();
+    let schema = format!(
+        "CREATE TABLE page (id INTEGER, part TEXT, page INTEGER, number INTEGER, services TEXT);
+         CREATE TABLE title (id INTEGER, page INTEGER, parent INTEGER);
+         INSERT INTO page VALUES (1, '1', 5, NULL, NULL), (2, '1', 6, NULL, NULL),
+                                 (3, '2', 1, NULL, NULL);
+         INSERT INTO title VALUES {};",
+        rows.join(",")
+    );
+    let book = package::read_bytes(&package_with(&schema), None).unwrap();
+    assert_eq!(book.headings.len(), 1);
+}

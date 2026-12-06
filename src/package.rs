@@ -9,9 +9,15 @@
 //! - Optional `catalog-entry.json` (see [`add_entry`]) providing book metadata
 //!   not stored in the package itself.
 //!
-//! Archives are read in memory without extracting files to disk.
-use crate::{book::levels_from_parents, lucene, text, Book, Error, Heading, Page, Result};
-use rusqlite::{Connection, OpenFlags};
+//! Archives are read in memory without extracting files to disk, and their
+//! SQLite databases with the crate's own reader, which runs no SQL.
+use crate::{
+    book::levels_from_parents,
+    lucene,
+    sqlite::{self, Affinity, Value},
+    text, Book, Error, Heading, Page, Result,
+};
+use std::ops::ControlFlow;
 use std::{collections::HashMap, io::Read, path::Path};
 
 /// Filename for an embedded catalog entry inside a book package.
@@ -95,8 +101,7 @@ fn read_from<R: Read + std::io::Seek>(
         let mut parts = name.rsplit('/');
         let leaf = parts.next().unwrap_or_default().to_owned();
         let parent = parts.next().unwrap_or_default();
-        // The zip reader stops at an entry's declared size, so declared
-        // sizes bound what is read.
+        // Declared sizes are summed upfront and enforced per entry below.
         unpacked = unpacked.saturating_add(file.size());
         if unpacked > MAX_UNPACKED {
             return Err(Error::Format(
@@ -118,11 +123,18 @@ fn read_from<R: Read + std::io::Seek>(
         } else {
             continue;
         };
-        let mut bytes = Vec::with_capacity(file.size().min(1 << 26) as usize);
+        let declared = file.size();
+        let mut bytes = Vec::with_capacity(declared.min(1 << 26) as usize);
+        // Never more than the declared size, whatever the zip reader does.
         file.by_ref()
-            .take(MAX_UNPACKED)
+            .take(declared.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(Error::Io)?;
+        if bytes.len() as u64 > declared {
+            return Err(Error::Format(
+                "Book package holds more than it declares".into(),
+            ));
+        }
         match target {
             0 => sqlite = Some((leaf, bytes)),
             1 => pages.push((leaf, bytes)),
@@ -162,43 +174,79 @@ fn local_id(document: &lucene::Document, book: Option<u32>) -> Option<u32> {
     local.parse().ok()
 }
 
-fn open_memory(bytes: &[u8]) -> Result<Connection> {
-    let sql = |e: rusqlite::Error| Error::Format(format!("Book database: {e}"));
-    let mut db = Connection::open_in_memory_with_flags(
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(sql)?;
-    harden(&db).map_err(sql)?;
-    db.deserialize_read_exact(rusqlite::MAIN_DB, bytes, bytes.len(), true)
-        .map_err(sql)?;
-    Ok(db)
+/// Hands each row of a table, holding the given columns, to `row`.
+fn each_row(
+    db: &sqlite::Database,
+    table: &str,
+    columns: &[&str],
+    row: impl FnMut(&[Value<'_>]),
+) -> std::result::Result<(), String> {
+    db.for_each(&db.table(table)?, columns, row)
 }
 
-/// Configures SQLite defensive flags and disables views, triggers, and trusted schemas.
-fn harden(db: &Connection) -> rusqlite::Result<()> {
-    use rusqlite::config::DbConfig;
-    db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-    db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-    db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
-    db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
-    Ok(())
-}
+// Typed reads of a column. NULL is `Some(None)`; a value of another type, or
+// out of range, is `None`, and the row it is in is skipped.
 
-/// Collects rows, skipping individual type-conversion errors while propagating I/O or format errors.
-fn rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>, what: &str) -> Result<Vec<T>> {
-    let mut out = Vec::new();
-    for row in rows {
-        match row {
-            Ok(row) => out.push(row),
-            Err(
-                rusqlite::Error::InvalidColumnType(..)
-                | rusqlite::Error::FromSqlConversionFailure(..)
-                | rusqlite::Error::IntegralValueOutOfRange(..),
-            ) => {}
-            Err(e) => return Err(Error::Format(format!("{what}: {e}"))),
-        }
+fn optional_i64(value: &Value) -> Option<Option<i64>> {
+    match value {
+        Value::Null => Some(None),
+        Value::Integer(n) => Some(Some(*n)),
+        _ => None,
     }
-    Ok(out)
+}
+
+fn optional_u32(value: &Value) -> Option<Option<u32>> {
+    optional_i64(value)?.map(u32::try_from).transpose().ok()
+}
+
+fn optional_text<'v>(value: &'v Value) -> Option<Option<&'v str>> {
+    match value {
+        Value::Null => Some(None),
+        Value::Text(t) => Some(Some(t)),
+        _ => None,
+    }
+}
+
+/// A row of the `page` table: id, part, and printed page number.
+fn page_row(row: &[Value]) -> Option<(u32, Option<String>, Option<u32>)> {
+    let [id, part, page] = row else {
+        return None;
+    };
+    let part = match part {
+        Value::Text(t) => Some(t.to_string()),
+        Value::Integer(n) => Some(n.to_string()),
+        _ => None,
+    };
+    Some((
+        optional_u32(id)??,
+        part.filter(|p| !p.is_empty() && p != "0"),
+        optional_i64(page)?
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0),
+    ))
+}
+
+/// A row of the `title` table: id, page, and parent.
+fn title_row(row: &[Value]) -> Option<(u32, u32, u32)> {
+    let [id, page, parent] = row else {
+        return None;
+    };
+    Some((
+        optional_u32(id)??,
+        optional_u32(page)?.unwrap_or(0),
+        optional_u32(parent)?.unwrap_or(0),
+    ))
+}
+
+/// Whether `hidden IS NULL OR hidden = 0` holds, comparing as SQLite does
+/// for a column of this affinity.
+fn visible(hidden: &Value, affinity: Affinity) -> bool {
+    match hidden {
+        Value::Null | Value::Integer(0) => true,
+        Value::Real(r) => *r == 0.0,
+        Value::Text(t) => affinity == Affinity::Text && t == "0",
+        _ => false,
+    }
 }
 
 fn assemble(
@@ -208,48 +256,22 @@ fn assemble(
     id: Option<u32>,
     entry: Option<&CatalogBook>,
 ) -> Result<Book> {
-    let sql = |e: rusqlite::Error| Error::Format(format!("Book database: {e}"));
-    let db = open_memory(sqlite)?;
-    let mut layout: Vec<(u32, Option<String>, Option<u32>)> = rows(
-        db.prepare("SELECT id, part, page FROM page ORDER BY id")
-            .map_err(sql)?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, u32>(0)?,
-                    row.get::<_, Option<rusqlite::types::Value>>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                ))
-            })
-            .map_err(sql)?,
-        "Book database",
-    )?
-    .into_iter()
-    .map(|(id, part, page)| {
-        let part = part.and_then(|v| match v {
-            rusqlite::types::Value::Text(t) => Some(t),
-            rusqlite::types::Value::Integer(n) => Some(n.to_string()),
-            _ => None,
-        });
-        (
-            id,
-            part.filter(|p| !p.is_empty() && p != "0"),
-            page.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0),
-        )
+    let error = |e: String| Error::Format(format!("Book database: {e}"));
+    let db = sqlite::Database::new(sqlite).map_err(error)?;
+    // Sorted by id further down, once pages missing from the table are added.
+    let mut layout: Vec<(u32, Option<String>, Option<u32>)> = Vec::new();
+    each_row(&db, "page", &["id", "part", "page"], |row| {
+        layout.extend(page_row(row));
     })
-    .collect();
-    let tree: Vec<(u32, u32, u32)> = rows(
-        db.prepare("SELECT id, page, parent FROM title ORDER BY id")
-            .map_err(sql)?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, u32>(0)?,
-                    row.get::<_, Option<u32>>(1)?.unwrap_or(0),
-                    row.get::<_, Option<u32>>(2)?.unwrap_or(0),
-                ))
-            })
-            .map_err(sql)?,
-        "Book database",
-    )?;
+    .map_err(error)?;
+    let mut tree: Vec<(u32, u32, u32)> = Vec::new();
+    each_row(&db, "title", &["id", "page", "parent"], |row| {
+        tree.extend(title_row(row));
+    })
+    .map_err(error)?;
+    tree.sort_by_key(|title| title.0);
+    // A title listed twice is one heading: its text is not copied again.
+    tree.dedup_by_key(|title| title.0);
 
     let title_text: HashMap<u32, String> = title_documents
         .iter()
@@ -400,38 +422,51 @@ pub fn add_entry(path: impl AsRef<Path>, entry: &CatalogBook) -> Result<()> {
     let path = path.as_ref();
     let json = serde_json::to_vec_pretty(entry).map_err(|e| Error::Format(e.to_string()))?;
     let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(zip_error)?;
-    if archive.index_for_name(ENTRY_FILE).is_some() {
-        // Zip archives cannot drop a file in place: copy the rest.
-        let mut temporary = path.as_os_str().to_owned();
-        temporary.push(format!(".{}.partial", std::process::id()));
-        let temporary = std::path::PathBuf::from(temporary);
-        let copied = copy_with_entry(&mut archive, &temporary, &json);
-        // Windows cannot replace a file that is still open.
-        drop(archive);
-        if let Err(e) = copied.and_then(|()| Ok(std::fs::rename(&temporary, path)?)) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(e);
-        }
-    } else {
-        drop(archive);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?;
-        let mut writer = zip::ZipWriter::new_append(file).map_err(zip_error)?;
-        write_entry(&mut writer, &json)?;
-        writer.finish().map_err(zip_error)?;
+    // The package is copied with the new entry and the copy renamed over it,
+    // so a crash leaves either the old package or the new one, never half of
+    // one. Zip archives cannot drop a file in place anyway.
+    let (file, temporary) = create_temporary(path)?;
+    let copied = copy_with_entry(&mut archive, file, &json);
+    // Windows cannot replace a file that is still open.
+    drop(archive);
+    if let Err(e) = copied.and_then(|()| Ok(std::fs::rename(&temporary, path)?)) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e);
     }
     Ok(())
+}
+
+/// A new file next to `path`, with a name no other call is using. It is
+/// created with `create_new`, which never opens an existing file or follows
+/// a symbolic link put in its place.
+fn create_temporary(path: &Path) -> Result<(std::fs::File, std::path::PathBuf)> {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut last = None;
+    for _ in 0..100 {
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}-{call}.partial", std::process::id()));
+        let name = std::path::PathBuf::from(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&name)
+        {
+            Ok(file) => return Ok((file, name)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last.map_or_else(|| Error::Format("no temporary file".into()), Error::Io))
 }
 
 /// Copies `archive` to `to` while replacing `catalog-entry.json` with `json`.
 fn copy_with_entry(
     archive: &mut zip::ZipArchive<std::fs::File>,
-    to: &Path,
+    to: std::fs::File,
     json: &[u8],
 ) -> Result<()> {
-    let mut writer = zip::ZipWriter::new(std::fs::File::create(to)?);
+    let mut writer = zip::ZipWriter::new(to);
     for index in 0..archive.len() {
         let file = archive.by_index_raw(index).map_err(zip_error)?;
         if file.name_raw() != ENTRY_FILE.as_bytes() {
@@ -482,6 +517,26 @@ struct CompactBook {
     card: Option<String>,
 }
 
+/// What a catalog may hold, in bytes, for a source of `size` bytes: books
+/// copy their category's and authors' names, so a small hostile source could
+/// otherwise name one long author a million times over.
+fn catalog_budget(size: usize) -> usize {
+    size.saturating_mul(4).saturating_add(64 << 20)
+}
+
+/// The bytes a catalog book holds.
+fn held(book: &CatalogBook) -> usize {
+    std::mem::size_of::<CatalogBook>()
+        + book.name.len()
+        + book.category.as_ref().map_or(0, String::len)
+        + book.card.as_ref().map_or(0, String::len)
+        + book
+            .authors
+            .iter()
+            .map(|a| std::mem::size_of::<CatalogAuthor>() + a.name.len())
+            .sum::<usize>()
+}
+
 /// Shamela 4 catalog loaded from `master.db` or a compact archive.
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
@@ -495,126 +550,170 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Opens a `master.db` SQLite database read-only and loads the catalog.
+    /// Reads a `master.db` catalog file. Changes Shamela has not yet moved
+    /// from a `-wal` file into it are not seen; Shamela does not use one.
     pub fn open(master_db: impl AsRef<Path>) -> Result<Self> {
-        let sql = |e: rusqlite::Error| Error::Format(format!("Catalog: {e}"));
-        let path = master_db.as_ref();
-        // SQLite reports a missing or unreadable file as its own error.
-        std::fs::File::open(path)?;
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(sql)?;
-        harden(&db).map_err(sql)?;
-        Self::from_connection(&db)
+        let too_large = || Error::Format("Catalog: larger than 2 GiB".into());
+        let file = std::fs::File::open(master_db.as_ref())?;
+        let size = file.metadata()?.len();
+        if size > MAX_UNPACKED {
+            return Err(too_large());
+        }
+        // The size only guides the first allocation; the read itself is capped.
+        let mut bytes = Vec::with_capacity(size.min(256 << 20) as usize + 1);
+        file.take(MAX_UNPACKED + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_UNPACKED {
+            return Err(too_large());
+        }
+        Self::from_bytes(&bytes)
     }
 
     /// Loads a `master.db` catalog from an in-memory byte slice.
     pub fn from_bytes(master_db: &[u8]) -> Result<Self> {
-        Self::from_connection(&open_memory(master_db)?)
-    }
+        let error = |e: String| Error::Format(format!("Catalog: {e}"));
+        let db = sqlite::Database::new(master_db).map_err(error)?;
+        let each = |table: &str, columns: &[&str], row: &mut dyn FnMut(&[Value<'_>])| {
+            each_row(&db, table, columns, row).map_err(error)
+        };
 
-    fn from_connection(db: &Connection) -> Result<Self> {
-        let sql = |e: rusqlite::Error| Error::Format(format!("Catalog: {e}"));
-        let mut categories: Vec<(u32, String, i64)> = rows(
-            db.prepare("SELECT category_id, category_name, category_order FROM category")
-                .map_err(sql)?
-                .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+        let mut categories: Vec<(u32, String, i64)> = Vec::new();
+        each(
+            "category",
+            &["category_id", "category_name", "category_order"],
+            &mut |row| {
+                let [id, name, order] = row else {
+                    return;
+                };
+                let category = || {
+                    Some((
+                        optional_u32(id)??,
+                        optional_text(name)??.to_owned(),
+                        optional_i64(order)?.unwrap_or(0),
                     ))
-                })
-                .map_err(sql)?,
-            "Catalog",
+                };
+                categories.extend(category());
+            },
         )?;
         categories.sort_by_key(|c| (c.2, c.0));
-        let category_names: HashMap<u32, String> = categories
+        let category_names: HashMap<u32, &str> = categories
             .iter()
-            .map(|(id, name, _)| (*id, name.clone()))
+            .map(|(id, name, _)| (*id, name.as_str()))
             .collect();
-        let authors: HashMap<u32, CatalogAuthor> = rows(
-            db.prepare("SELECT author_id, author_name, death_number FROM author")
-                .map_err(sql)?
-                .query_map([], |r| {
-                    Ok(CatalogAuthor {
-                        id: r.get(0)?,
-                        name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                        death: r
-                            .get::<_, Option<i64>>(2)?
+        let mut authors: HashMap<u32, CatalogAuthor> = HashMap::new();
+        each(
+            "author",
+            &["author_id", "author_name", "death_number"],
+            &mut |row| {
+                let [id, name, death] = row else {
+                    return;
+                };
+                let author = || {
+                    Some(CatalogAuthor {
+                        id: optional_u32(id)??,
+                        name: optional_text(name)?.unwrap_or_default().to_owned(),
+                        death: optional_i64(death)?
                             .and_then(|d| i32::try_from(d).ok())
                             .filter(|d| *d > 0 && *d < 99999),
                     })
-                })
-                .map_err(sql)?,
-            "Catalog",
-        )?
-        .into_iter()
-        .map(|a| (a.id, a))
-        .collect();
-        let mut statement = db
-            .prepare(
-                "SELECT book_id, book_name, book_category, authors, main_author, printed, \
-                 major_online, minor_online FROM book WHERE hidden IS NULL OR hidden = 0 \
-                 ORDER BY book_id",
-            )
-            .map_err(sql)?;
-        let books = rows(
-            statement
-                .query_map([], |r| {
-                    let author_ids: Option<rusqlite::types::Value> = r.get(3)?;
-                    let main: Option<u32> = r.get(4)?;
-                    Ok((
-                        r.get::<_, u32>(0)?,
-                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                        r.get::<_, Option<u32>>(2)?,
-                        author_ids,
-                        main,
-                        r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                        r.get::<_, Option<u32>>(6)?.unwrap_or(0),
-                        r.get::<_, Option<u32>>(7)?.unwrap_or(0),
-                    ))
-                })
-                .map_err(sql)?,
-            "Catalog",
-        )?
-        .into_iter()
-        .map(
-            |(id, name, category, author_ids, main, printed, major, minor)| {
-                let mut ids: Vec<u32> = match author_ids {
-                    Some(rusqlite::types::Value::Text(t)) => t
-                        .split(|c: char| !c.is_ascii_digit())
-                        .filter_map(|s| s.parse().ok())
-                        .collect(),
-                    Some(rusqlite::types::Value::Integer(n)) => {
-                        u32::try_from(n).ok().into_iter().collect()
-                    }
-                    _ => Vec::new(),
                 };
-                if let Some(main) = main {
-                    ids.retain(|a| *a != main);
-                    ids.insert(0, main);
-                }
-                CatalogBook {
-                    id,
-                    name: name.trim().to_owned(),
-                    category: category.and_then(|c| category_names.get(&c).cloned()),
-                    authors: ids.iter().filter_map(|a| authors.get(a).cloned()).collect(),
-                    major,
-                    minor,
-                    printed: printed == 1,
-                    card: None,
+                // A later row with the same id wins.
+                if let Some(author) = author() {
+                    authors.insert(author.id, author);
                 }
             },
-        )
-        .collect();
-        let version = db
-            .query_row("SELECT value FROM version WHERE key = 'master'", [], |r| {
-                r.get(0)
-            })
-            .ok();
+        )?;
+
+        let book_table = db.table("book").map_err(error)?;
+        let hidden = book_table.affinity("hidden").unwrap_or(Affinity::Blob);
+        let columns = [
+            "book_id",
+            "book_name",
+            "book_category",
+            "authors",
+            "main_author",
+            "printed",
+            "major_online",
+            "minor_online",
+            "hidden",
+        ];
+        let mut budget = catalog_budget(master_db.len());
+        let mut over_budget = false;
+        let mut listed = std::collections::HashSet::new();
+        let mut books: Vec<CatalogBook> = Vec::new();
+        db.try_for_each(&book_table, &columns, |row| {
+            let [id, name, category, author_ids, main, printed, major, minor, hidden_value] = row
+            else {
+                return ControlFlow::Continue(());
+            };
+            if !visible(hidden_value, hidden) {
+                return ControlFlow::Continue(());
+            }
+            let mut book = || {
+                let main = optional_u32(main)?;
+                // The main author first, then the others in order, each once.
+                listed.clear();
+                let mut list = Vec::new();
+                let mut add = |a: u32| {
+                    if listed.insert(a) {
+                        list.extend(authors.get(&a).cloned());
+                    }
+                };
+                main.map(&mut add);
+                match author_ids {
+                    Value::Text(t) => t
+                        .split(|c: char| !c.is_ascii_digit())
+                        .filter_map(|s| s.parse().ok())
+                        .for_each(&mut add),
+                    Value::Integer(n) => u32::try_from(*n).ok().map_or((), &mut add),
+                    _ => {}
+                }
+                Some(CatalogBook {
+                    id: optional_u32(id)??,
+                    name: optional_text(name)?.unwrap_or_default().trim().to_owned(),
+                    category: optional_u32(category)?
+                        .and_then(|c| category_names.get(&c).map(|&n| n.to_owned())),
+                    authors: list,
+                    major: optional_u32(major)?.unwrap_or(0),
+                    minor: optional_u32(minor)?.unwrap_or(0),
+                    printed: optional_i64(printed)?.unwrap_or(0) == 1,
+                    card: None,
+                })
+            };
+            let Some(book) = book() else {
+                return ControlFlow::Continue(());
+            };
+            match budget.checked_sub(held(&book)) {
+                Some(left) => {
+                    budget = left;
+                    books.push(book);
+                    ControlFlow::Continue(())
+                }
+                None => {
+                    over_budget = true;
+                    ControlFlow::Break(())
+                }
+            }
+        })
+        .map_err(error)?;
+        if over_budget {
+            return Err(error(
+                "the books repeat more text than the file holds".into(),
+            ));
+        }
+        books.sort_by_key(|b| b.id);
+
+        // Like `SELECT value FROM version WHERE key = 'master'`: no row, or
+        // a value that is not a number, is no version.
+        let mut version = None;
+        if let Ok(table) = db.table("version") {
+            let _ = db.try_for_each(&table, &["key", "value"], |row| match row {
+                [Value::Text(key), value] if key == "master" => {
+                    version = optional_u32(value).flatten();
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            });
+        }
         Ok(Self {
             books,
             categories: categories.into_iter().map(|c| c.1).collect(),
@@ -685,10 +784,12 @@ impl Catalog {
             .map_err(|e| Error::Format(format!("Compact catalog: {e}")))?;
         let authors: HashMap<u32, &CatalogAuthor> =
             compact.authors.iter().map(|a| (a.id, a)).collect();
-        let mut books: Vec<CatalogBook> = compact
-            .books
-            .into_iter()
-            .map(|book| CatalogBook {
+        let mut budget = catalog_budget(json.len());
+        let mut listed = std::collections::HashSet::new();
+        let mut books: Vec<CatalogBook> = Vec::with_capacity(compact.books.len());
+        for book in compact.books {
+            listed.clear();
+            let book = CatalogBook {
                 id: book.id,
                 name: book.name,
                 category: book
@@ -697,14 +798,19 @@ impl Catalog {
                 authors: book
                     .authors
                     .iter()
+                    .filter(|&&a| listed.insert(a))
                     .filter_map(|a| authors.get(a).map(|&a| a.clone()))
                     .collect(),
                 major: book.major,
                 minor: book.minor,
                 printed: book.printed,
                 card: book.card,
-            })
-            .collect();
+            };
+            budget = budget.checked_sub(held(&book)).ok_or_else(|| {
+                Error::Format("Compact catalog: the books repeat more text than it holds".into())
+            })?;
+            books.push(book);
+        }
         books.sort_by_key(|b| b.id);
         Ok(Self {
             books,
@@ -856,5 +962,43 @@ mod tests {
         assert_eq!(name.file_name(), "708-1-0.zip");
         assert_eq!(PackageName::parse("708.zip"), None);
         assert_eq!(PackageName::parse("708-1-0-2.zip"), None);
+    }
+
+    /// `visible` must agree with SQLite's `hidden IS NULL OR hidden = 0`,
+    /// whatever the column's declared type.
+    #[test]
+    fn hidden_books_are_filtered_as_sqlite_filters_them() {
+        let values =
+            "NULL, 0, 1, -1, 0.0, -0.0, 0.5, '0', '00', ' 0', '0.0', '', 'x', X'', X'00', 1e-300";
+        for declared in ["", "INTEGER", "TEXT", "REAL", "NUMERIC", "BLOB", "BOOLEAN"] {
+            let mut db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch(&format!("CREATE TABLE t(hidden {declared})"))
+                .unwrap();
+            for value in values.split(", ") {
+                db.execute_batch(&format!("INSERT INTO t VALUES ({value})"))
+                    .unwrap();
+            }
+            let expected: Vec<i64> = db
+                .prepare("SELECT rowid FROM t WHERE hidden IS NULL OR hidden = 0")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let file = db.serialize(rusqlite::MAIN_DB).unwrap().to_vec();
+            let db = sqlite::Database::new(&file).unwrap();
+            let table = db.table("t").unwrap();
+            let affinity = table.affinity("hidden").unwrap();
+            let mut actual: Vec<i64> = Vec::new();
+            let mut rowid = 0;
+            db.for_each(&table, &["hidden"], |row| {
+                rowid += 1;
+                if visible(&row[0], affinity) {
+                    actual.push(rowid);
+                }
+            })
+            .unwrap();
+            assert_eq!(actual, expected, "hidden {declared}");
+        }
     }
 }
