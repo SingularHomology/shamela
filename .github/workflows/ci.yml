@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      lockfile-artifact:
+        description: Artifact containing an updated Cargo.lock to test
+        type: string
+        default: ""
   workflow_dispatch:
 
 permissions:
@@ -26,6 +32,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - if: inputs.lockfile-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.lockfile-artifact }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
@@ -35,6 +45,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - if: inputs.lockfile-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.lockfile-artifact }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --no-default-features
@@ -46,6 +60,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - if: inputs.lockfile-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.lockfile-artifact }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -61,6 +79,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - if: inputs.lockfile-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.lockfile-artifact }}
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked --all-features

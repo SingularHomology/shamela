@@ -209,3 +209,16 @@ fn damaged_compound_and_live_files_are_refused() {
     short.push(live_docs("_0", 1, &[]));
     assert!(error(short).contains("live documents"));
 }
+
+#[test]
+fn field_names_are_not_copied_past_a_budget() {
+    // One 4 KB field name used by 30,000 tiny fields would be 120 MB of
+    // copies from an index of a few hundred kilobytes.
+    let name: &'static str = Box::leak("n".repeat(4096).into_boxed_str());
+    let document: Vec<Field> = (0..30_000).map(|_| Field::Int(name, 0)).collect();
+    let files = segment("_0", &[document], Options::default());
+    let input: usize = files.iter().map(|f| f.1.len()).sum();
+    assert!(input < 1 << 20, "{input}");
+    let error = documents_of(segments_in(files).unwrap()).unwrap_err();
+    assert!(error.to_string().contains("far more"), "{error}");
+}

@@ -33,6 +33,8 @@ pub mod book;
 pub mod lucene;
 #[cfg(feature = "package")]
 pub mod package;
+#[cfg(feature = "package")]
+mod sqlite;
 pub mod text;
 
 pub use book::{Book, Heading, Page, Paragraph};

@@ -59,20 +59,36 @@ pub struct Heading {
     pub text: String,
 }
 
+/// A paragraph's match key while headings are anchored.
+enum Key {
+    Unknown,
+    Known(String),
+    /// The paragraph is a heading already.
+    Taken,
+}
+
 impl Book {
     /// Links each heading in [`Self::headings`] to its corresponding paragraph,
     /// inserting a heading paragraph if no matching line exists on the target page.
     ///
     /// Expects `headings` to be sorted by page (as produced by the readers).
     /// Headings already linked via Shamela 4 inline markup are left unchanged.
+    /// A book that would take unreasonably long has its remaining headings
+    /// left out of the text; they stay in [`Self::headings`].
     pub fn anchor_headings(&mut self) {
+        /// How much anchoring may do across the book, counting a step for
+        /// each paragraph looked at or moved, plus one for every 8 bytes of
+        /// text turned into a key and every 32 bytes compared. Real books
+        /// need a few million; a page built to hold a hundred thousand
+        /// headings and lines, or long ones alike, would otherwise take hours.
+        const WORK: usize = 1 << 26;
+
         let order: std::collections::HashMap<u32, usize> = self
             .pages
             .iter()
             .enumerate()
             .map(|(i, p)| (p.id, i))
             .collect();
-        // Headings on pages that do not exist go to the nearest earlier page.
         let page_ids: Vec<u32> = {
             let mut ids: Vec<u32> = self.pages.iter().map(|p| p.id).collect();
             ids.sort_unstable();
@@ -83,11 +99,13 @@ impl Book {
             .iter()
             .flat_map(|p| p.paragraphs.iter().filter_map(|para| para.heading))
             .collect();
-        for index in 0..self.headings.len() {
+        // Each heading only changes its own page, so the headings are taken
+        // page by page, in their order, and each page's keys worked out once.
+        let mut by_page: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for (index, heading) in self.headings.iter().enumerate() {
             if tied.contains(&index) {
                 continue;
             }
-            let heading = &self.headings[index];
             let page_id = if order.contains_key(&heading.page) {
                 heading.page
             } else {
@@ -99,36 +117,79 @@ impl Book {
                     at => page_ids[at - 1],
                 }
             };
-            let wanted = text::match_key(&heading.text);
-            let page = &mut self.pages[order[&page_id]];
-            let found = page.paragraphs.iter().position(|para| {
-                para.heading.is_none() && {
-                    let key = text::match_key(&para.text);
-                    !key.is_empty()
-                        && (key == wanted
-                            || key.starts_with(&wanted) && wanted.chars().count() >= 8)
+            by_page.entry(order[&page_id]).or_default().push(index);
+        }
+        let mut work = WORK;
+        for (page, indexes) in by_page {
+            let page = &mut self.pages[page];
+            // Each paragraph's key, worked out when first needed: a heading
+            // usually matches the first line of its page.
+            let mut keys: Vec<Key> = page
+                .paragraphs
+                .iter()
+                .map(|p| {
+                    if p.heading.is_none() {
+                        Key::Unknown
+                    } else {
+                        Key::Taken
+                    }
+                })
+                .collect();
+            for index in indexes {
+                let heading = &self.headings[index];
+                // Its key, and room to move every paragraph for an insert.
+                let cost = 1 + keys.len() + heading.text.len() / 8;
+                let Some(left) = work.checked_sub(cost) else {
+                    return;
+                };
+                work = left;
+                let wanted = text::match_key(&heading.text);
+                let long = wanted.chars().nth(7).is_some();
+                let mut found = None;
+                for (at, key) in keys.iter_mut().enumerate() {
+                    if let Key::Unknown = key {
+                        let text = &page.paragraphs[at].text;
+                        let Some(left) = work.checked_sub(1 + text.len() / 8) else {
+                            return;
+                        };
+                        work = left;
+                        *key = Key::Known(text::match_key(text));
+                    }
+                    if let Key::Known(key) = key {
+                        let Some(left) = work.checked_sub(1 + key.len().min(wanted.len()) / 32)
+                        else {
+                            return;
+                        };
+                        work = left;
+                        if !key.is_empty() && (*key == wanted || long && key.starts_with(&wanted)) {
+                            found = Some(at);
+                            break;
+                        }
+                    }
                 }
-            });
-            match found {
-                Some(at) => page.paragraphs[at].heading = Some(index),
-                None => {
-                    // Among the titles already on this page, in heading
-                    // order.
-                    let paragraphs = &page.paragraphs;
-                    let at = match paragraphs.iter().position(|p| p.heading > Some(index)) {
-                        Some(later) => later,
-                        None => paragraphs
-                            .iter()
-                            .rposition(|p| p.heading.is_some())
-                            .map_or(0, |i| i + 1),
-                    };
-                    page.paragraphs.insert(
-                        at,
-                        Paragraph {
-                            text: heading.text.clone(),
-                            heading: Some(index),
-                        },
-                    );
+                match found {
+                    Some(at) => {
+                        page.paragraphs[at].heading = Some(index);
+                        keys[at] = Key::Taken;
+                    }
+                    None => {
+                        let paragraphs = &page.paragraphs;
+                        let at = match paragraphs.iter().position(|p| p.heading > Some(index)) {
+                            Some(later) => later,
+                            None => paragraphs
+                                .iter()
+                                .rposition(|p| p.heading.is_some())
+                                .map_or(0, |i| i + 1),
+                        };
+                        page.paragraphs.insert(
+                            at,
+                            Paragraph {
+                                text: heading.text.clone(),
+                                heading: Some(index),
+                            },
+                        );
+                        keys.insert(at, Key::Taken);
+                    }
                 }
             }
         }
@@ -276,5 +337,29 @@ mod tests {
         assert_eq!(Book::page_label(&page).as_deref(), Some("ص ١٥"));
         page.part = Some("2".into());
         assert_eq!(Book::page_label(&page).as_deref(), Some("ج ٢ ص ١٥"));
+    }
+
+    #[test]
+    fn anchoring_stops_before_it_takes_hours() {
+        // Twenty thousand headings for one page of twenty thousand lines.
+        let lines: Vec<String> = (0..20_000).map(|i| format!("سطر رقم {i}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut book = Book {
+            pages: vec![page(1, &lines)],
+            headings: (0..20_000)
+                .map(|i| Heading {
+                    id: i,
+                    page: 1,
+                    level: 1,
+                    text: format!("عنوان {i}"),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        book.anchor_headings();
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        let placed = book.pages[0].paragraphs.len() - 20_000;
+        assert!(placed > 0 && placed < 20_000, "{placed}");
     }
 }

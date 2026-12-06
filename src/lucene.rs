@@ -24,6 +24,21 @@ const MAX_EXPANSION: usize = 1100;
 /// Maximum decompressed size of a single chunk.
 const MAX_CHUNK_BYTES: usize = 256 << 20;
 
+/// What decoding an index may cost: its decompressed text and the copies of
+/// field names its documents hold, together at most 32 times the size of its
+/// files, plus a 64 MiB allowance. Real indexes decode to about their own
+/// size; compression formats allow a thousand times that.
+fn budget_for(input: usize) -> usize {
+    input.saturating_mul(32).saturating_add(64 << 20)
+}
+
+fn charge(budget: &mut usize, cost: usize) -> Result<(), Error> {
+    *budget = budget
+        .checked_sub(cost)
+        .ok_or_else(|| corrupt("decodes to far more than its files hold"))?;
+    Ok(())
+}
+
 /// Stored field value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -205,8 +220,18 @@ impl Segment {
         Ok(names)
     }
 
+    /// The bytes of the segment's files.
+    fn size(&self) -> usize {
+        let files: usize = self.files.values().map(Vec::len).sum();
+        files + self.live.as_ref().map_or(0, |live| live.len() * 8)
+    }
+
     /// Reads all live documents in segment order.
     pub fn documents(&self) -> Result<Vec<Document>, Error> {
+        self.documents_within(&mut budget_for(self.size()))
+    }
+
+    fn documents_within(&self, budget: &mut usize) -> Result<Vec<Document>, Error> {
         let names = self.field_names()?;
         let chunk_size = {
             let mut meta = Input::new(self.file(".fdm")?);
@@ -229,6 +254,10 @@ impl Segment {
             .checked_sub(FOOTER_LENGTH)
             .ok_or_else(|| corrupt("stored fields file too short"))?;
         let mut documents = Vec::new();
+        // One decompressor, block buffer and chunk buffer serve every chunk.
+        let mut state = high.then(Box::<DecompressorOxide>::default);
+        let mut buffer = Vec::new();
+        let mut data = Vec::new();
         // Deleted documents count too: they keep their place in the segment.
         let mut seen = 0usize;
         while input.at < end {
@@ -254,14 +283,16 @@ impl Segment {
             if total > allowed {
                 return Err(corrupt("chunk larger than its file allows"));
             }
-            let mut data = Vec::new();
+            charge(budget, total)?;
+            data.clear();
+            data.reserve(total);
             if sliced {
                 while data.len() < total {
                     let slice = chunk_size.min(total - data.len());
-                    decompress(&mut input, slice, high, &mut data)?;
+                    decompress(&mut input, slice, &mut state, &mut buffer, &mut data)?;
                 }
             } else {
-                decompress(&mut input, total, high, &mut data)?;
+                decompress(&mut input, total, &mut state, &mut buffer, &mut data)?;
             }
             let mut offset = 0;
             for (fields, length) in field_counts.iter().zip(&lengths) {
@@ -271,7 +302,7 @@ impl Segment {
                     let bytes = data
                         .get(range)
                         .ok_or_else(|| corrupt("document outside its chunk"))?;
-                    documents.push(read_document(bytes, *fields as usize, &names)?);
+                    documents.push(read_document(bytes, *fields as usize, &names, budget)?);
                 }
                 seen += 1;
             }
@@ -343,6 +374,7 @@ fn read_document(
     bytes: &[u8],
     fields: usize,
     names: &HashMap<u32, String>,
+    budget: &mut usize,
 ) -> Result<Document, Error> {
     let mut input = Input::new(bytes);
     let mut document = Document::default();
@@ -365,6 +397,8 @@ fn read_document(
             .get(&number)
             .cloned()
             .unwrap_or_else(|| format!("#{number}"));
+        // Each field holds its own copy of its name.
+        charge(budget, std::mem::size_of::<(String, Value)>() + name.len())?;
         document.fields.push((name, value));
     }
     Ok(document)
@@ -421,11 +455,13 @@ fn read_tlong(input: &mut Input) -> Result<i64, Error> {
 }
 
 /// Decompresses a chunk slice of `length` bytes (preset dictionary followed by
-/// independent blocks) and appends it to `out`.
+/// independent blocks) and appends it to `out`. `state` is the DEFLATE
+/// decompressor, or `None` for LZ4; `buffer` is scratch space.
 fn decompress(
     input: &mut Input,
     length: usize,
-    deflate: bool,
+    state: &mut Option<Box<DecompressorOxide>>,
+    buffer: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> Result<(), Error> {
     let dictionary_length = input.vsize()?;
@@ -435,9 +471,12 @@ fn decompress(
     }
     // Each block is decoded after the dictionary in the same buffer, which
     // is reused rather than copied for every block.
-    let mut buffer = vec![0u8; dictionary_length + block_length.min(length - dictionary_length)];
-    let mut state = deflate.then(Box::<DecompressorOxide>::default);
-    match &mut state {
+    buffer.clear();
+    buffer.resize(
+        dictionary_length + block_length.min(length - dictionary_length),
+        0,
+    );
+    match state {
         Some(state) => {
             let compressed = input.vsize()?;
             inflate(
@@ -456,7 +495,7 @@ fn decompress(
                     input.vint()?;
                 }
             }
-            lz4(input, &mut buffer, 0, dictionary_length)?;
+            lz4(input, buffer, 0, dictionary_length)?;
         }
     }
     out.extend_from_slice(&buffer[..dictionary_length]);
@@ -464,7 +503,7 @@ fn decompress(
     while done < length {
         let wanted = block_length.min(length - done);
         let block = &mut buffer[..dictionary_length + wanted];
-        match &mut state {
+        match state {
             Some(state) => {
                 let compressed = input.vsize()?;
                 inflate(state, input.take(compressed)?, block, dictionary_length)?;
@@ -665,9 +704,10 @@ pub fn read_documents(dir: &Path) -> Result<Vec<Document>, Error> {
 
 /// Reads all live documents from `segments` in order.
 pub fn documents_of(segments: Vec<Segment>) -> Result<Vec<Document>, Error> {
+    let mut budget = budget_for(segments.iter().map(Segment::size).sum());
     let mut documents = Vec::new();
     for segment in segments {
-        documents.extend(segment.documents()?);
+        documents.extend(segment.documents_within(&mut budget)?);
         if documents.len() > MAX_DOCUMENTS {
             return Err(corrupt("too many documents"));
         }

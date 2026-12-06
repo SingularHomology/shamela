@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "shamela"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jetdb",
  "miniz_oxide",

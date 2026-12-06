@@ -1,6 +1,6 @@
 [package]
 name = "shamela"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Read al-Maktaba al-Shamela books: Shamela 3 .bok files, Shamela 4 book packages and the Shamela 4 catalog"
@@ -17,16 +17,18 @@ default = ["bok", "package"]
 # Shamela 3 .bok files (Microsoft Access / Jet databases).
 bok = ["dep:jetdb"]
 # Shamela 4 book packages and the master.db catalog (SQLite and Lucene).
-package = ["dep:rusqlite", "dep:zip", "dep:serde", "dep:serde_json"]
+package = ["dep:zip", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 jetdb = { version = "0.4.0", optional = true }
 miniz_oxide = "0.9.1"
-# Bundles SQLite statically.
-rusqlite = { version = "0.43.0", features = ["bundled", "serialize"], optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "lzma"], optional = true }
+
+[dev-dependencies]
+# Real SQLite, only to write test databases and check the reader against.
+rusqlite = { version = "0.43.0", features = ["bundled", "serialize"] }
 
 [package.metadata.docs.rs]
 all-features = true
