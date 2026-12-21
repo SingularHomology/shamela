@@ -28,7 +28,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 
 [dev-dependencies]
 # Real SQLite, only to write test databases and check the reader against.
-rusqlite = { version = "0.43.0", features = ["bundled", "serialize"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "serialize"] }
 
 [package.metadata.docs.rs]
 all-features = true
